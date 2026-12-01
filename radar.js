@@ -62,6 +62,7 @@ export function addRadar(L, map, panel, controls, toggle, timestamp, dialog) {
   let timer;
   let scheduled;
   let request;
+  let lastCheck;
   const timeFormat = new Intl.DateTimeFormat('en-US', {
     month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
   });
@@ -99,15 +100,30 @@ export function addRadar(L, map, panel, controls, toggle, timestamp, dialog) {
 
   async function load() {
     if (!visible()) return;
-    const region = coverage(map.getCenter().wrap());
+    const center = map.getCenter();
+    const region = coverage(center.wrap());
     const size = map.getSize();
+    const view = [center.lat, center.lng, map.getZoom(), size.x, size.y].join(',');
+    const now = Date.now();
+    if (lastCheck?.view === view) {
+      const elapsed = now - lastCheck.time;
+      if (elapsed >= 0 && elapsed < REFRESH_MS) {
+        scheduled = setTimeout(load, REFRESH_MS - elapsed);
+        return;
+      }
+    }
+
+    request?.abort();
+    request = undefined;
     if (!region || !size.x || !size.y) {
+      lastCheck = undefined;
       clearFrames();
       timestamp.textContent = 'Radar unavailable for this map area.';
       return;
     }
 
-    request?.abort();
+    lastCheck = {view, time: now};
+    scheduled = setTimeout(load, REFRESH_MS);
     const controller = new AbortController();
     request = controller;
     const timeout = setTimeout(() => controller.abort(), 12000);
@@ -132,7 +148,7 @@ export function addRadar(L, map, panel, controls, toggle, timestamp, dialog) {
         const image = await frameImage(url, controller.signal);
         return image ? {time, layer: L.imageOverlay(image, bounds, {opacity: .76, interactive: false})} : null;
       }));
-      if (request !== controller || !visible()) return;
+      if (request !== controller) return;
       const loaded = images.filter(Boolean);
       if (!loaded.length) throw new Error('Radar images are unavailable.');
       clearFrames();
@@ -149,13 +165,8 @@ export function addRadar(L, map, panel, controls, toggle, timestamp, dialog) {
 
   function schedule() {
     clearTimeout(scheduled);
-    request?.abort();
-    request = undefined;
-    if (!visible()) {
-      clearFrames();
-      return;
-    }
-    scheduled = setTimeout(load, 300);
+    setPlayback();
+    if (visible()) scheduled = setTimeout(load, 300);
   }
 
   map.on('moveend resize', schedule);
@@ -165,9 +176,5 @@ export function addRadar(L, map, panel, controls, toggle, timestamp, dialog) {
     playing = !playing;
     setPlayback();
   });
-  setInterval(() => {
-    if (visible() && !request) load();
-  }, REFRESH_MS);
-  setPlayback();
   schedule();
 }

@@ -1,6 +1,6 @@
-import {HOUR, buildForecast, distanceMeters, fetchPoint, fetchForecast, fetchCurrentConditions} from './forecast.js?v=12';
+import {HOUR, buildForecast, distanceMeters, fetchPoint, fetchForecast, fetchCurrentConditions} from './forecast.js?v=13';
 import {createChart} from './chart.js?v=25';
-import {addRadar} from './radar.js?v=3';
+import {addRadar} from './radar.js?v=4';
 
 const byId = id => document.getElementById(id);
 const theme = byId('theme');
@@ -61,6 +61,8 @@ const draw = createChart(byId('plot'), byId('legend'), byId('tooltip'), byId('ch
   },
 });
 const LOCATION_RADIUS_METERS = 1609.344;
+const LOCATION_CHECK_INTERVAL = 5 * 60000;
+const WEATHER_CHECK_INTERVAL = 30000;
 const REGIONAL_ZOOM = 7;
 
 const {L} = window;
@@ -70,7 +72,9 @@ let selection;
 let forecast;
 let request;
 let forecastTimer;
-let lastForecastCheck;
+let nextWeatherCheck;
+let lastWeatherCheck;
+let weatherPoint;
 let automaticLocation;
 let locationPermission;
 
@@ -194,6 +198,7 @@ function choosePoint(point, {fromMap = false, source = 'manual'} = {}) {
     if (fromMap && !firstSelection) map.panTo(position);
     else map.setView(position, Math.max(REGIONAL_ZOOM, map.getZoom()), {animate: false});
   }
+  weatherPoint = undefined;
   loadForecast();
 }
 
@@ -222,22 +227,32 @@ function showConditions(observation, timeZone) {
     `Observed ${time}`].filter(Boolean).join(' · ');
 }
 
-function updateForecastClock() {
+function checkWeather({resumed = false} = {}) {
   clearTimeout(forecastTimer);
+  if (document.hidden) return;
+
   const now = Date.now();
   const hour = Math.floor(now / HOUR) * HOUR;
-  forecastTimer = setTimeout(updateForecastClock, hour + HOUR - now);
+  // A late timer also catches sleep when the tab stays visible.
+  const delayed = now - nextWeatherCheck >= WEATHER_CHECK_INTERVAL;
+  nextWeatherCheck = Math.min(now + WEATHER_CHECK_INTERVAL, hour + HOUR);
+  forecastTimer = setTimeout(checkWeather, nextWeatherCheck - now);
+
   if (forecast && forecast.first !== hour) {
     forecast = {...forecast, ...buildForecast(forecast.properties, now)};
     draw(forecast, days, {preserveView: true});
   }
-  if (!document.hidden && selection && !refresh.disabled && lastForecastCheck !== hour) {
+
+  if (resumed || delayed) automaticLocation?.checkPosition?.(now);
+
+  if (!selection || request) return;
+  if (now - lastWeatherCheck >= HOUR || now < lastWeatherCheck) {
     loadForecast({automatic: true});
   }
 }
 
 async function loadForecast({automatic = false, preserveView = automatic} = {}) {
-  lastForecastCheck = Math.floor(Date.now() / HOUR) * HOUR;
+  lastWeatherCheck = Date.now();
   request?.abort();
   const controller = new AbortController();
   request = controller;
@@ -247,7 +262,7 @@ async function loadForecast({automatic = false, preserveView = automatic} = {}) 
   const locationCoordinates = selected.source === 'manual' ? coordinates(selected) : '';
   const locationDetail = selected.source === 'ip' ? 'Approximate location from IP' : locationCoordinates;
   const defaultLabel = locationCoordinates || 'Current location';
-  if (!keepVisible) {
+  if (!automatic && !keepVisible) {
     forecast = null;
     place.textContent = selected.name || defaultLabel;
     status.textContent = 'Loading the NWS grid forecast…';
@@ -261,20 +276,21 @@ async function loadForecast({automatic = false, preserveView = automatic} = {}) 
   refresh.disabled = true;
   let observationWork;
   try {
-    const point = automatic && keepVisible ? forecast.point : await fetchPoint(selected.lat, selected.lon, controller.signal);
+    const point = (automatic && weatherPoint) || await fetchPoint(selected.lat, selected.lon, controller.signal);
     if (request !== controller) return;
-    if (!automatic || !keepVisible) {
-      conditions.hidden = false;
+    weatherPoint = point;
+    conditions.hidden = false;
+    if (!automatic || !conditionsSource.textContent) {
       conditionsValues.textContent = '';
       conditionsSource.textContent = 'Looking up nearby station observations…';
-      observationWork = fetchCurrentConditions(point, selected, controller.signal)
-        .then(observation => {
-          if (request === controller) showConditions(observation, point.timeZone || 'UTC');
-        })
-        .catch(() => {
-          if (request === controller) showConditions(null);
-        });
     }
+    observationWork = fetchCurrentConditions(point, selected, controller.signal)
+      .then(observation => {
+        if (request === controller) showConditions(observation, point.timeZone || 'UTC');
+      })
+      .catch(() => {
+        if (request === controller) showConditions(null);
+      });
     const result = await fetchForecast(point, selected.lat, selected.lon, controller.signal);
     if (request !== controller) return;
     forecast = result;
@@ -290,18 +306,18 @@ async function loadForecast({automatic = false, preserveView = automatic} = {}) 
     chart.hidden = range.hidden = false;
     draw(result, days, {preserveView: keepVisible});
   } catch (error) {
-    if (request !== controller || (automatic && keepVisible)) return;
+    if (request !== controller) return;
+    if (!observationWork && automatic) showConditions(null);
+    if (automatic && keepVisible) return;
     status.hidden = false;
     if (error.status === 404) status.textContent = 'NWS has no forecast grid here. Try a point on land within the United States.';
     else if (controller.signal.reason === 'timeout') status.textContent = 'The NWS request timed out. Select Refresh to try again.';
     else status.textContent = 'Could not load the NWS forecast. Select Refresh to try again or choose another location.';
   } finally {
-    if (request === controller) {
-      refresh.disabled = false;
-      if (lastForecastCheck !== Math.floor(Date.now() / HOUR) * HOUR) updateForecastClock();
-    }
+    if (request === controller) refresh.disabled = false;
     await observationWork;
     clearTimeout(timeout);
+    if (request === controller) request = undefined;
   }
 }
 
@@ -375,14 +391,26 @@ function useLocation() {
   }
   estimateLocation(session);
 
-  session.watch = navigator.geolocation.watchPosition(({coords}) => {
+  const positionOptions = {enableHighAccuracy: true, maximumAge: 30000, timeout: 8500};
+  let lastPositionCheck = Date.now();
+
+  function usePosition({coords}) {
     if (automaticLocation !== session) return;
+    lastPositionCheck = Date.now();
     session.ipRequest?.abort();
     showLocationStatus();
     const point = {lat: coords.latitude, lon: coords.longitude};
     if (selection?.source === 'device' && distanceMeters(selection, point) < LOCATION_RADIUS_METERS) return;
     choosePoint(point, {source: 'device'});
-  }, deviceLocationUnavailable, {enableHighAccuracy: true, maximumAge: 30000, timeout: 8500});
+  }
+
+  session.checkPosition = now => {
+    if (now >= lastPositionCheck && now - lastPositionCheck < LOCATION_CHECK_INTERVAL) return;
+    if (locationPermission && locationPermission.state !== 'granted') return;
+    lastPositionCheck = now;
+    navigator.geolocation.getCurrentPosition(usePosition, () => {}, positionOptions);
+  };
+  session.watch = navigator.geolocation.watchPosition(usePosition, deviceLocationUnavailable, positionOptions);
 }
 
 navigator.permissions?.query({name: 'geolocation'}).then(permission => {
@@ -397,8 +425,11 @@ navigator.permissions?.query({name: 'geolocation'}).then(permission => {
 
 locate.addEventListener('click', useLocation);
 refresh.addEventListener('click', () => loadForecast({preserveView: true}));
-document.addEventListener('visibilitychange', updateForecastClock);
-updateForecastClock();
+const resumeWeather = () => checkWeather({resumed: true});
+document.addEventListener('visibilitychange', resumeWeather);
+window.addEventListener('focus', resumeWeather);
+window.addEventListener('pageshow', resumeWeather);
+checkWeather();
 
 const stateNames = Object.fromEntries(
   'AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA PR RI SC SD TN TX UT VT VA WA WV WI WY'

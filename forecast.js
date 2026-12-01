@@ -177,7 +177,7 @@ export async function fetchCurrentConditions(point, location, signal) {
   for (const station of candidates) {
     try {
       const url = `https://api.weather.gov/stations/${encodeURIComponent(station.id)}/observations/latest`;
-      const {properties} = await getNws(url, signal);
+      const {properties} = await getNws(url, signal, 'no-cache');
       const observedAt = Date.parse(properties?.timestamp);
       const age = Date.now() - observedAt;
       if (!Number.isFinite(age) || age > HOUR || age < -5 * 60000) continue;
